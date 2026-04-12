@@ -8,962 +8,372 @@ const MONGO_URL = process.env.MONGO_URL;
 const DB_NAME = process.env.DB_NAME || 'strand_salon_db';
 const JWT_SECRET = process.env.JWT_SECRET || 'strand-salon-jwt-secret-vexo-2024';
 
-let cachedClient = null;
 let cachedDb = null;
-
 async function getDb() {
   if (cachedDb) return cachedDb;
   const client = new MongoClient(MONGO_URL);
   await client.connect();
-  cachedClient = client;
   cachedDb = client.db(DB_NAME);
   return cachedDb;
 }
 
-// Utility functions
 function json(data, status = 200) {
-  return NextResponse.json(data, {
-    status,
-    headers: {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    }
-  });
+  return NextResponse.json(data, { status, headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type,Authorization' } });
 }
 
-function timeToMinutes(time) {
-  const [h, m] = time.split(':').map(Number);
-  return h * 60 + m;
+function timeToMinutes(t) { const [h, m] = t.split(':').map(Number); return h * 60 + m; }
+function minutesToTime(m) { return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`; }
+function fmtDate(d) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
+function genRef() { return 'STR-' + Math.random().toString(36).substring(2, 7).toUpperCase(); }
+function genToken(p) { return jwt.sign(p, JWT_SECRET, { expiresIn: '7d' }); }
+function verifyToken(t) { return jwt.verify(t, JWT_SECRET); }
+function getAuth(req) {
+  const h = req.headers.get('authorization');
+  if (!h || !h.startsWith('Bearer ')) return null;
+  try { return verifyToken(h.split(' ')[1]); } catch { return null; }
 }
 
-function minutesToTime(mins) {
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-}
+// ========== HANDLERS ==========
 
-function formatDate(date) {
-  const y = date.getFullYear();
-  const mo = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${mo}-${d}`;
-}
-
-function generateRef() {
-  return 'STR-' + Math.random().toString(36).substring(2, 7).toUpperCase();
-}
-
-function generateToken(payload) {
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
-}
-
-function verifyToken(token) {
-  return jwt.verify(token, JWT_SECRET);
-}
-
-function getAuthFromRequest(request) {
-  const authHeader = request.headers.get('authorization');
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-  try {
-    return verifyToken(authHeader.split(' ')[1]);
-  } catch {
-    return null;
-  }
-}
-
-function hashPassword(password) {
-  return bcrypt.hashSync(password, 10);
-}
-
-function comparePassword(password, hash) {
-  return bcrypt.compareSync(password, hash);
-}
-
-// ==================== ROUTE HANDLERS ====================
-
-// GET /api/services
-async function handleGetServices() {
+async function getServices() {
   const db = await getDb();
-  const services = await db.collection('services').find({ active: { $ne: false } }).toArray();
-  return json({ data: services.map(({ _id, ...s }) => s) });
+  const svcs = await db.collection('services').find({ active: { $ne: false } }).toArray();
+  return json({ data: svcs.map(({ _id, ...s }) => s) });
 }
 
-// GET /api/staff
-async function handleGetStaff() {
+async function getStaff() {
   const db = await getDb();
   const staff = await db.collection('staff').find({ available: { $ne: false } }).toArray();
   return json({ data: staff.map(({ _id, ...s }) => s) });
 }
 
-// GET /api/availability?staff_id=X&date=YYYY-MM-DD&service_id=Y
-async function handleGetAvailability(request) {
-  const { searchParams } = new URL(request.url);
+async function getAvailability(req) {
+  const { searchParams } = new URL(req.url);
   const staffId = searchParams.get('staff_id');
   const dateStr = searchParams.get('date');
   const serviceId = searchParams.get('service_id');
-
-  if (!dateStr || !serviceId) return json({ error: 'date and service_id required', slots: [] }, 400);
+  if (!dateStr || !serviceId) return json({ slots: [] });
 
   const db = await getDb();
-  const service = await db.collection('services').findOne({ id: serviceId });
-  if (!service) return json({ error: 'Service not found', slots: [] }, 400);
+  const svc = await db.collection('services').findOne({ id: serviceId });
+  if (!svc) return json({ slots: [] });
+  const dur = svc.duration_mins;
+  const [y, mo, da] = dateStr.split('-').map(Number);
+  const dow = new Date(y, mo - 1, da).getDay();
+  if (dow === 0) return json({ slots: [] });
 
-  const duration = service.duration_mins;
-  const dateParts = dateStr.split('-').map(Number);
-  const dateObj = new Date(dateParts[0], dateParts[1] - 1, dateParts[2]);
-  const dayOfWeek = dateObj.getDay();
+  let sids = [];
+  if (staffId && staffId !== 'any') { sids = [staffId]; }
+  else { const all = await db.collection('staff').find({ available: { $ne: false } }).toArray(); sids = all.map(s => s.id); }
 
-  if (dayOfWeek === 0) return json({ slots: [] });
+  const avails = await db.collection('availability').find({ staff_id: { $in: sids }, day_of_week: dow }).toArray();
+  const bookings = await db.collection('appointments').find({ staff_id: { $in: sids }, date: dateStr, status: { $ne: 'cancelled' } }).toArray();
+  const bSvcIds = [...new Set(bookings.map(b => b.service_id))];
+  const bSvcs = await db.collection('services').find({ id: { $in: bSvcIds } }).toArray();
+  const svcMap = Object.fromEntries(bSvcs.map(s => [s.id, s]));
 
-  let staffIds = [];
-  if (staffId && staffId !== 'any') {
-    staffIds = [staffId];
-  } else {
-    const allStaff = await db.collection('staff').find({ available: { $ne: false } }).toArray();
-    staffIds = allStaff.map(s => s.id);
-  }
-
-  const availabilities = await db.collection('availability').find({
-    staff_id: { $in: staffIds },
-    day_of_week: dayOfWeek
-  }).toArray();
-
-  const existingBookings = await db.collection('appointments').find({
-    staff_id: { $in: staffIds },
-    date: dateStr,
-    status: { $ne: 'cancelled' }
-  }).toArray();
-
-  const bookingServiceIds = [...new Set(existingBookings.map(b => b.service_id))];
-  const bookingServices = await db.collection('services').find({ id: { $in: bookingServiceIds } }).toArray();
-  const serviceMap = Object.fromEntries(bookingServices.map(s => [s.id, s]));
-
-  const allSlots = [];
-
-  for (const avail of availabilities) {
-    const startMins = timeToMinutes(avail.start_time);
-    const endMins = timeToMinutes(avail.end_time);
-
-    for (let slotStart = startMins; slotStart + duration <= endMins; slotStart += 30) {
-      const slotEnd = slotStart + duration;
-      const staffBookings = existingBookings.filter(b => b.staff_id === avail.staff_id);
-      let isAvailable = true;
-
-      for (const booking of staffBookings) {
-        const bStart = timeToMinutes(booking.start_time);
-        const bEnd = bStart + (serviceMap[booking.service_id]?.duration_mins || 30);
-        if (slotStart < bEnd && slotEnd > bStart) {
-          isAvailable = false;
-          break;
-        }
+  const slots = [];
+  for (const av of avails) {
+    const st = timeToMinutes(av.start_time), en = timeToMinutes(av.end_time);
+    for (let s = st; s + dur <= en; s += 30) {
+      const e = s + dur;
+      const sBookings = bookings.filter(b => b.staff_id === av.staff_id);
+      let free = true;
+      for (const b of sBookings) {
+        const bs = timeToMinutes(b.start_time), be = bs + (svcMap[b.service_id]?.duration_mins || 30);
+        if (s < be && e > bs) { free = false; break; }
       }
-
-      if (isAvailable) {
-        allSlots.push({ time: minutesToTime(slotStart), staff_id: avail.staff_id });
-      }
+      if (free) slots.push({ time: minutesToTime(s), staff_id: av.staff_id });
     }
   }
 
-  // Filter past times if booking today
-  const today = formatDate(new Date());
-  let filteredSlots = allSlots;
-  if (dateStr === today) {
-    const now = new Date();
-    const currentMins = now.getHours() * 60 + now.getMinutes() + 60;
-    filteredSlots = allSlots.filter(s => timeToMinutes(s.time) >= currentMins);
+  // Filter past slots if today
+  let filtered = slots;
+  if (dateStr === fmtDate(new Date())) {
+    const now = new Date(); const cur = now.getHours() * 60 + now.getMinutes() + 60;
+    filtered = slots.filter(s => timeToMinutes(s.time) >= cur);
   }
 
   if (!staffId || staffId === 'any') {
-    const timeMap = new Map();
-    for (const slot of filteredSlots) {
-      if (!timeMap.has(slot.time)) timeMap.set(slot.time, slot);
-    }
-    return json({ slots: Array.from(timeMap.values()).sort((a, b) => a.time.localeCompare(b.time)) });
+    const tm = new Map();
+    for (const s of filtered) { if (!tm.has(s.time)) tm.set(s.time, s); }
+    return json({ slots: Array.from(tm.values()).sort((a, b) => a.time.localeCompare(b.time)) });
   }
-
-  return json({ slots: filteredSlots.sort((a, b) => a.time.localeCompare(b.time)) });
+  return json({ slots: filtered.sort((a, b) => a.time.localeCompare(b.time)) });
 }
 
-// POST /api/bookings
-async function handleCreateBooking(request) {
+async function createBooking(req) {
   const db = await getDb();
-  const body = await request.json();
+  const body = await req.json();
   const { service_id, staff_id, date, start_time, customer } = body;
+  if (!service_id || !date || !start_time || !customer) return json({ error: 'Missing fields' }, 400);
 
-  if (!service_id || !date || !start_time || !customer) {
-    return json({ error: 'Missing required fields' }, 400);
+  const svc = await db.collection('services').findOne({ id: service_id });
+  if (!svc) return json({ error: 'Service not found' }, 400);
+
+  let sid = staff_id;
+  if (!sid || sid === 'any') {
+    const [y, mo, da] = date.split('-').map(Number);
+    const dow = new Date(y, mo - 1, da).getDay();
+    const sm = timeToMinutes(start_time), em = sm + svc.duration_mins;
+    const avails = await db.collection('availability').find({ day_of_week: dow }).toArray();
+    const possible = avails.filter(a => sm >= timeToMinutes(a.start_time) && em <= timeToMinutes(a.end_time)).map(a => a.staff_id);
+    const conflicts = await db.collection('appointments').find({ staff_id: { $in: possible }, date, status: { $ne: 'cancelled' } }).toArray();
+    const cSvcs = await db.collection('services').find({ id: { $in: [...new Set(conflicts.map(c => c.service_id))] } }).toArray();
+    const cMap = Object.fromEntries(cSvcs.map(s => [s.id, s]));
+    const free = possible.filter(p => !conflicts.filter(c => c.staff_id === p).some(c => { const cs = timeToMinutes(c.start_time), ce = cs + (cMap[c.service_id]?.duration_mins || 30); return sm < ce && em > cs; }));
+    if (free.length === 0) return json({ error: 'No staff available' }, 400);
+    sid = free[0];
   }
 
-  const service = await db.collection('services').findOne({ id: service_id });
-  if (!service) return json({ error: 'Service not found' }, 400);
-
-  // Resolve staff
-  let actualStaffId = staff_id;
-  if (!staff_id || staff_id === 'any') {
-    const dateParts = date.split('-').map(Number);
-    const dateObj = new Date(dateParts[0], dateParts[1] - 1, dateParts[2]);
-    const dayOfWeek = dateObj.getDay();
-    const startMins = timeToMinutes(start_time);
-    const endMins = startMins + service.duration_mins;
-
-    const avails = await db.collection('availability').find({ day_of_week: dayOfWeek }).toArray();
-    const possibleStaff = avails.filter(a => {
-      const aStart = timeToMinutes(a.start_time);
-      const aEnd = timeToMinutes(a.end_time);
-      return startMins >= aStart && endMins <= aEnd;
-    }).map(a => a.staff_id);
-
-    const conflicts = await db.collection('appointments').find({
-      staff_id: { $in: possibleStaff }, date, status: { $ne: 'cancelled' }
-    }).toArray();
-
-    const svcIds = [...new Set(conflicts.map(b => b.service_id))];
-    const svcs = await db.collection('services').find({ id: { $in: svcIds } }).toArray();
-    const svcMap = Object.fromEntries(svcs.map(s => [s.id, s]));
-
-    const freeStaff = possibleStaff.filter(sid => {
-      const staffConflicts = conflicts.filter(b => b.staff_id === sid);
-      return !staffConflicts.some(b => {
-        const bStart = timeToMinutes(b.start_time);
-        const bEnd = bStart + (svcMap[b.service_id]?.duration_mins || 30);
-        return startMins < bEnd && endMins > bStart;
-      });
-    });
-
-    if (freeStaff.length === 0) return json({ error: 'No staff available at this time' }, 400);
-    actualStaffId = freeStaff[0];
-  }
-
-  const staffMember = await db.collection('staff').findOne({ id: actualStaffId });
+  const staffMember = await db.collection('staff').findOne({ id: sid });
   if (!staffMember) return json({ error: 'Staff not found' }, 400);
 
-  // Create or find customer
-  let existingCustomer = await db.collection('customers').findOne({ email: customer.email.toLowerCase() });
-  let customerId;
-
-  if (existingCustomer) {
-    customerId = existingCustomer.id;
-    await db.collection('customers').updateOne(
-      { id: customerId },
-      { $set: { first_name: customer.firstName, last_name: customer.lastName, phone: customer.phone } }
-    );
-  } else {
-    customerId = uuidv4();
-    const newCust = {
-      id: customerId,
-      email: customer.email.toLowerCase(),
-      first_name: customer.firstName,
-      last_name: customer.lastName,
-      phone: customer.phone,
-      created_at: new Date().toISOString(),
-      has_account: false
-    };
-    if (customer.create_account && customer.password) {
-      newCust.password_hash = hashPassword(customer.password);
-      newCust.has_account = true;
-    }
-    await db.collection('customers').insertOne(newCust);
+  let cust = await db.collection('customers').findOne({ email: customer.email.toLowerCase() });
+  let custId;
+  if (cust) { custId = cust.id; }
+  else {
+    custId = uuidv4();
+    await db.collection('customers').insertOne({ id: custId, email: customer.email.toLowerCase(), first_name: customer.firstName, last_name: customer.lastName, phone: customer.phone || '', created_at: new Date().toISOString() });
   }
 
-  // If existing customer wants to create account now
-  if (existingCustomer && !existingCustomer.has_account && customer.create_account && customer.password) {
-    await db.collection('customers').updateOne(
-      { id: customerId },
-      { $set: { password_hash: hashPassword(customer.password), has_account: true } }
-    );
-  }
+  const ref = genRef();
+  const appt = { id: uuidv4(), customer_id: custId, staff_id: sid, service_id, date, start_time, status: 'confirmed', notes: '', reference: ref, created_at: new Date().toISOString() };
+  await db.collection('appointments').insertOne(appt);
 
-  const appointmentId = uuidv4();
-  const reference = generateRef();
-  const appointment = {
-    id: appointmentId,
-    customer_id: customerId,
-    staff_id: actualStaffId,
-    service_id,
-    date,
-    start_time,
-    status: 'confirmed',
-    notes: body.notes || '',
-    reference,
-    created_at: new Date().toISOString()
-  };
+  console.log(`[BOOKING] ${ref} | ${svc.name} | ${date} ${start_time} | ${staffMember.name} | ${customer.email}`);
 
-  await db.collection('appointments').insertOne(appointment);
-
-  // Mock email
-  console.log(`\n=== BOOKING CONFIRMATION EMAIL ===`);
-  console.log(`To: ${customer.email}`);
-  console.log(`Subject: Booking Confirmed — The Strand Salon`);
-  console.log(`Reference: ${reference}`);
-  console.log(`Service: ${service.name} (€${service.price})`);
-  console.log(`Date: ${date} at ${start_time}`);
-  console.log(`Staff: ${staffMember.name}`);
-  console.log(`Address: 14 Grafton Street, Dublin 2`);
-  console.log(`================================\n`);
-
-  return json({
-    data: {
-      ...appointment,
-      service_name: service.name,
-      service_price: service.price,
-      service_duration: service.duration_mins,
-      staff_name: staffMember.name,
-      customer_name: `${customer.firstName} ${customer.lastName}`,
-      customer_email: customer.email
-    }
-  });
+  return json({ data: { ...appt, service_name: svc.name, service_price: svc.price, service_duration: svc.duration_mins, staff_name: staffMember.name, customer_name: `${customer.firstName} ${customer.lastName}`, customer_email: customer.email } });
 }
 
-// GET /api/bookings/:id
-async function handleGetBooking(id) {
-  const db = await getDb();
-  const appt = await db.collection('appointments').findOne({ id });
-  if (!appt) return json({ error: 'Booking not found' }, 404);
-
-  const service = await db.collection('services').findOne({ id: appt.service_id });
-  const staff = await db.collection('staff').findOne({ id: appt.staff_id });
-  const customer = await db.collection('customers').findOne({ id: appt.customer_id });
-
-  const { _id, ...booking } = appt;
-  return json({
-    data: {
-      ...booking,
-      service_name: service?.name,
-      service_price: service?.price,
-      service_duration: service?.duration_mins,
-      staff_name: staff?.name,
-      customer_name: customer ? `${customer.first_name} ${customer.last_name}` : 'Unknown',
-      customer_email: customer?.email
-    }
-  });
-}
-
-// POST /api/auth/register
-async function handleAuthRegister(request) {
-  const db = await getDb();
-  const { email, password, firstName, lastName, phone } = await request.json();
-
-  if (!email || !password) return json({ error: 'Email and password required' }, 400);
-
-  const existing = await db.collection('customers').findOne({ email: email.toLowerCase() });
-  if (existing && existing.has_account) return json({ error: 'Account already exists' }, 400);
-
-  if (existing) {
-    await db.collection('customers').updateOne(
-      { id: existing.id },
-      { $set: { password_hash: hashPassword(password), has_account: true, first_name: firstName || existing.first_name, last_name: lastName || existing.last_name, phone: phone || existing.phone } }
-    );
-    const token = generateToken({ id: existing.id, email: existing.email, role: 'customer' });
-    return json({ token, user: { id: existing.id, email: existing.email, first_name: firstName || existing.first_name, last_name: lastName || existing.last_name } });
-  }
-
-  const id = uuidv4();
-  const cust = {
-    id, email: email.toLowerCase(), first_name: firstName, last_name: lastName,
-    phone, password_hash: hashPassword(password), has_account: true, created_at: new Date().toISOString()
-  };
-  await db.collection('customers').insertOne(cust);
-  const token = generateToken({ id, email: email.toLowerCase(), role: 'customer' });
-  return json({ token, user: { id, email: cust.email, first_name: firstName, last_name: lastName } });
-}
-
-// POST /api/auth/login
-async function handleAuthLogin(request) {
-  const db = await getDb();
-  const { email, password } = await request.json();
-
-  const customer = await db.collection('customers').findOne({ email: email.toLowerCase(), has_account: true });
-  if (!customer) return json({ error: 'Invalid email or password' }, 401);
-  if (!comparePassword(password, customer.password_hash)) return json({ error: 'Invalid email or password' }, 401);
-
-  const token = generateToken({ id: customer.id, email: customer.email, role: 'customer' });
-  return json({ token, user: { id: customer.id, email: customer.email, first_name: customer.first_name, last_name: customer.last_name } });
-}
-
-// GET /api/auth/me
-async function handleAuthMe(request) {
-  const auth = getAuthFromRequest(request);
-  if (!auth || auth.role !== 'customer') return json({ error: 'Unauthorized' }, 401);
-
-  const db = await getDb();
-  const customer = await db.collection('customers').findOne({ id: auth.id });
-  if (!customer) return json({ error: 'User not found' }, 404);
-
-  const { _id, password_hash, ...user } = customer;
-  return json({ data: user });
-}
-
-// GET /api/account/bookings
-async function handleAccountBookings(request) {
-  const auth = getAuthFromRequest(request);
-  if (!auth || auth.role !== 'customer') return json({ error: 'Unauthorized' }, 401);
-
-  const db = await getDb();
-  const bookings = await db.collection('appointments').find({ customer_id: auth.id }).sort({ date: -1, start_time: -1 }).toArray();
-
-  const serviceIds = [...new Set(bookings.map(b => b.service_id))];
-  const staffIds = [...new Set(bookings.map(b => b.staff_id))];
-  const services = await db.collection('services').find({ id: { $in: serviceIds } }).toArray();
-  const staffList = await db.collection('staff').find({ id: { $in: staffIds } }).toArray();
-  const svcMap = Object.fromEntries(services.map(s => [s.id, s]));
-  const staffMap = Object.fromEntries(staffList.map(s => [s.id, s]));
-
-  const enriched = bookings.map(({ _id, ...b }) => ({
-    ...b,
-    service_name: svcMap[b.service_id]?.name,
-    service_price: svcMap[b.service_id]?.price,
-    staff_name: staffMap[b.staff_id]?.name
-  }));
-
-  return json({ data: enriched });
-}
-
-// PATCH /api/account/bookings/:id/cancel
-async function handleCancelBooking(request, bookingId) {
-  const auth = getAuthFromRequest(request);
-  if (!auth || auth.role !== 'customer') return json({ error: 'Unauthorized' }, 401);
-
-  const db = await getDb();
-  const booking = await db.collection('appointments').findOne({ id: bookingId, customer_id: auth.id });
-  if (!booking) return json({ error: 'Booking not found' }, 404);
-
-  await db.collection('appointments').updateOne({ id: bookingId }, { $set: { status: 'cancelled' } });
-  return json({ message: 'Booking cancelled' });
-}
-
-// GET /api/account/profile
-async function handleAccountProfile(request) {
-  const auth = getAuthFromRequest(request);
-  if (!auth || auth.role !== 'customer') return json({ error: 'Unauthorized' }, 401);
-
-  const db = await getDb();
-  const customer = await db.collection('customers').findOne({ id: auth.id });
-  if (!customer) return json({ error: 'Not found' }, 404);
-  const { _id, password_hash, ...user } = customer;
-  return json({ data: user });
-}
-
-// PUT /api/account/profile
-async function handleUpdateProfile(request) {
-  const auth = getAuthFromRequest(request);
-  if (!auth || auth.role !== 'customer') return json({ error: 'Unauthorized' }, 401);
-
-  const db = await getDb();
-  const body = await request.json();
-  const updates = {};
-  if (body.first_name) updates.first_name = body.first_name;
-  if (body.last_name) updates.last_name = body.last_name;
-  if (body.phone) updates.phone = body.phone;
-
-  await db.collection('customers').updateOne({ id: auth.id }, { $set: updates });
-  return json({ message: 'Profile updated' });
-}
-
-// POST /api/admin/login
-async function handleAdminLogin(request) {
-  const { email, password } = await request.json();
-  if (email === 'admin@strandsalon.ie' && password === 'VexoDemo2024') {
-    const token = generateToken({ role: 'admin', email });
-    return json({ token, user: { email, name: 'Admin', role: 'admin' } });
+async function adminLogin(req) {
+  const { email, password } = await req.json();
+  if (email === 'admin@demo.com' && password === 'demo123') {
+    return json({ token: genToken({ role: 'admin', email }), user: { email, name: 'Admin' } });
   }
   return json({ error: 'Invalid credentials' }, 401);
 }
 
-// GET /api/admin/stats
-async function handleAdminStats() {
+async function adminStats() {
   const db = await getDb();
-  const today = formatDate(new Date());
-
+  const today = fmtDate(new Date());
   const todayCount = await db.collection('appointments').countDocuments({ date: today, status: { $ne: 'cancelled' } });
-
-  const now = new Date();
-  const weekStart = new Date(now);
-  weekStart.setDate(now.getDate() - now.getDay() + 1);
-  const weekEnd = new Date(weekStart);
-  weekEnd.setDate(weekEnd.getDate() + 6);
-  const weekCount = await db.collection('appointments').countDocuments({
-    date: { $gte: formatDate(weekStart), $lte: formatDate(weekEnd) },
-    status: { $ne: 'cancelled' }
-  });
-
+  const totalBookings = await db.collection('appointments').countDocuments({ status: { $ne: 'cancelled' } });
   const totalClients = await db.collection('customers').countDocuments();
 
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-  const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-  const monthBookings = await db.collection('appointments').find({
-    date: { $gte: formatDate(monthStart), $lte: formatDate(monthEnd) },
-    status: { $ne: 'cancelled' }
-  }).toArray();
-
-  const svcIds = [...new Set(monthBookings.map(b => b.service_id))];
+  const now = new Date();
+  const monthStart = fmtDate(new Date(now.getFullYear(), now.getMonth(), 1));
+  const monthEnd = fmtDate(new Date(now.getFullYear(), now.getMonth() + 1, 0));
+  const monthAppts = await db.collection('appointments').find({ date: { $gte: monthStart, $lte: monthEnd }, status: { $ne: 'cancelled' } }).toArray();
+  const svcIds = [...new Set(monthAppts.map(a => a.service_id))];
   const svcs = await db.collection('services').find({ id: { $in: svcIds } }).toArray();
-  const svcMap = Object.fromEntries(svcs.map(s => [s.id, s]));
-  const revenue = monthBookings.reduce((sum, b) => sum + (svcMap[b.service_id]?.price || 0), 0);
+  const sMap = Object.fromEntries(svcs.map(s => [s.id, s]));
+  const revenue = monthAppts.reduce((t, a) => t + (sMap[a.service_id]?.price || 0), 0);
 
-  // Today's schedule enriched
-  const todaySchedule = await db.collection('appointments').find({ date: today }).sort({ start_time: 1 }).toArray();
-  const custIds = [...new Set(todaySchedule.map(b => b.customer_id))];
-  const staffIds = [...new Set(todaySchedule.map(b => b.staff_id))];
-  const allSvcIds = [...new Set(todaySchedule.map(b => b.service_id))];
+  const todaySched = await db.collection('appointments').find({ date: today }).sort({ start_time: 1 }).toArray();
+  const cIds = [...new Set(todaySched.map(a => a.customer_id))];
+  const stIds = [...new Set(todaySched.map(a => a.staff_id))];
+  const svIds = [...new Set(todaySched.map(a => a.service_id))];
+  const custs = await db.collection('customers').find({ id: { $in: cIds } }).toArray();
+  const staffs = await db.collection('staff').find({ id: { $in: stIds } }).toArray();
+  const services = await db.collection('services').find({ id: { $in: svIds } }).toArray();
+  const cM = Object.fromEntries(custs.map(c => [c.id, c]));
+  const stM = Object.fromEntries(staffs.map(s => [s.id, s]));
+  const svM = Object.fromEntries(services.map(s => [s.id, s]));
 
-  const customers = await db.collection('customers').find({ id: { $in: custIds } }).toArray();
-  const staffList = await db.collection('staff').find({ id: { $in: staffIds } }).toArray();
-  const allSvcs = await db.collection('services').find({ id: { $in: allSvcIds } }).toArray();
+  const schedule = todaySched.map(({ _id, ...a }) => ({ ...a, customer_name: cM[a.customer_id] ? `${cM[a.customer_id].first_name} ${cM[a.customer_id].last_name}` : '?', staff_name: stM[a.staff_id]?.name || '?', service_name: svM[a.service_id]?.name || '?', service_price: svM[a.service_id]?.price || 0, service_duration: svM[a.service_id]?.duration_mins || 0 }));
 
-  const custMap = Object.fromEntries(customers.map(c => [c.id, c]));
-  const staffMap = Object.fromEntries(staffList.map(s => [s.id, s]));
-  const allSvcMap = Object.fromEntries(allSvcs.map(s => [s.id, s]));
-
-  const enrichedSchedule = todaySchedule.map(({ _id, ...b }) => ({
-    ...b,
-    customer_name: custMap[b.customer_id] ? `${custMap[b.customer_id].first_name} ${custMap[b.customer_id].last_name}` : 'Unknown',
-    staff_name: staffMap[b.staff_id]?.name || 'Unknown',
-    service_name: allSvcMap[b.service_id]?.name || 'Unknown',
-    service_price: allSvcMap[b.service_id]?.price || 0,
-    service_duration: allSvcMap[b.service_id]?.duration_mins || 0
-  }));
-
-  // Upcoming 7 days
-  const upcomingEnd = new Date(now);
-  upcomingEnd.setDate(now.getDate() + 7);
-  const upcoming = await db.collection('appointments').find({
-    date: { $gt: today, $lte: formatDate(upcomingEnd) },
-    status: { $ne: 'cancelled' }
-  }).sort({ date: 1, start_time: 1 }).toArray();
-
-  const upCustIds = [...new Set(upcoming.map(b => b.customer_id))];
-  const upStaffIds = [...new Set(upcoming.map(b => b.staff_id))];
-  const upSvcIds = [...new Set(upcoming.map(b => b.service_id))];
-  const upCusts = await db.collection('customers').find({ id: { $in: upCustIds } }).toArray();
-  const upStaff = await db.collection('staff').find({ id: { $in: upStaffIds } }).toArray();
-  const upSvcs = await db.collection('services').find({ id: { $in: upSvcIds } }).toArray();
-  const upCustMap = Object.fromEntries(upCusts.map(c => [c.id, c]));
-  const upStaffMap = Object.fromEntries(upStaff.map(s => [s.id, s]));
-  const upSvcMap = Object.fromEntries(upSvcs.map(s => [s.id, s]));
-
-  const enrichedUpcoming = upcoming.map(({ _id, ...b }) => ({
-    ...b,
-    customer_name: upCustMap[b.customer_id] ? `${upCustMap[b.customer_id].first_name} ${upCustMap[b.customer_id].last_name}` : 'Unknown',
-    staff_name: upStaffMap[b.staff_id]?.name || 'Unknown',
-    service_name: upSvcMap[b.service_id]?.name || 'Unknown',
-    service_price: upSvcMap[b.service_id]?.price || 0
-  }));
-
-  return json({
-    data: {
-      today_bookings: todayCount,
-      week_bookings: weekCount,
-      total_clients: totalClients,
-      revenue,
-      today_schedule: enrichedSchedule,
-      upcoming: enrichedUpcoming
-    }
-  });
+  return json({ data: { today_bookings: todayCount, total_bookings: totalBookings, total_clients: totalClients, revenue, today_schedule: schedule } });
 }
 
-// GET /api/admin/bookings
-async function handleAdminBookings(request) {
+async function adminBookings(req) {
   const db = await getDb();
-  const { searchParams } = new URL(request.url);
+  const { searchParams } = new URL(req.url);
   const status = searchParams.get('status');
-  const staffFilter = searchParams.get('staff_id');
+  const staffF = searchParams.get('staff_id');
+  const search = searchParams.get('search');
   const dateFrom = searchParams.get('date_from');
   const dateTo = searchParams.get('date_to');
-  const search = searchParams.get('search');
 
-  const query = {};
-  if (status && status !== 'all') query.status = status;
-  if (staffFilter) query.staff_id = staffFilter;
-  if (dateFrom || dateTo) {
-    query.date = {};
-    if (dateFrom) query.date.$gte = dateFrom;
-    if (dateTo) query.date.$lte = dateTo;
-  }
+  const q = {};
+  if (status && status !== 'all') q.status = status;
+  if (staffF) q.staff_id = staffF;
+  if (dateFrom || dateTo) { q.date = {}; if (dateFrom) q.date.$gte = dateFrom; if (dateTo) q.date.$lte = dateTo; }
 
-  let bookings = await db.collection('appointments').find(query).sort({ date: -1, start_time: -1 }).toArray();
+  let appts = await db.collection('appointments').find(q).sort({ date: -1, start_time: -1 }).toArray();
+  const cIds = [...new Set(appts.map(a => a.customer_id))];
+  const stIds = [...new Set(appts.map(a => a.staff_id))];
+  const svIds = [...new Set(appts.map(a => a.service_id))];
+  const custs = await db.collection('customers').find({ id: { $in: cIds } }).toArray();
+  const staffs = await db.collection('staff').find({ id: { $in: stIds } }).toArray();
+  const services = await db.collection('services').find({ id: { $in: svIds } }).toArray();
+  const cM = Object.fromEntries(custs.map(c => [c.id, c]));
+  const stM = Object.fromEntries(staffs.map(s => [s.id, s]));
+  const svM = Object.fromEntries(services.map(s => [s.id, s]));
 
-  const custIds = [...new Set(bookings.map(b => b.customer_id))];
-  const staffIds = [...new Set(bookings.map(b => b.staff_id))];
-  const svcIds = [...new Set(bookings.map(b => b.service_id))];
-  const custs = await db.collection('customers').find({ id: { $in: custIds } }).toArray();
-  const staffList = await db.collection('staff').find({ id: { $in: staffIds } }).toArray();
-  const svcs = await db.collection('services').find({ id: { $in: svcIds } }).toArray();
-  const custMap = Object.fromEntries(custs.map(c => [c.id, c]));
-  const staffMap = Object.fromEntries(staffList.map(s => [s.id, s]));
-  const svcMap = Object.fromEntries(svcs.map(s => [s.id, s]));
-
-  let enriched = bookings.map(({ _id, ...b }) => ({
-    ...b,
-    customer_name: custMap[b.customer_id] ? `${custMap[b.customer_id].first_name} ${custMap[b.customer_id].last_name}` : 'Unknown',
-    customer_email: custMap[b.customer_id]?.email || '',
-    staff_name: staffMap[b.staff_id]?.name || 'Unknown',
-    service_name: svcMap[b.service_id]?.name || 'Unknown',
-    service_price: svcMap[b.service_id]?.price || 0
-  }));
-
-  if (search) {
-    const s = search.toLowerCase();
-    enriched = enriched.filter(b => b.customer_name.toLowerCase().includes(s) || b.customer_email.toLowerCase().includes(s));
-  }
-
-  return json({ data: enriched });
+  let data = appts.map(({ _id, ...a }) => ({ ...a, customer_name: cM[a.customer_id] ? `${cM[a.customer_id].first_name} ${cM[a.customer_id].last_name}` : '?', customer_email: cM[a.customer_id]?.email || '', staff_name: stM[a.staff_id]?.name || '?', service_name: svM[a.service_id]?.name || '?', service_price: svM[a.service_id]?.price || 0, service_duration: svM[a.service_id]?.duration_mins || 0 }));
+  if (search) { const s = search.toLowerCase(); data = data.filter(d => d.customer_name.toLowerCase().includes(s) || d.customer_email.includes(s)); }
+  return json({ data });
 }
 
-// PATCH /api/admin/bookings/:id
-async function handleAdminUpdateBooking(request, id) {
+async function adminUpdateBooking(req, id) {
   const db = await getDb();
-  const body = await request.json();
-  const updates = {};
-  if (body.status) updates.status = body.status;
-  if (body.notes !== undefined) updates.notes = body.notes;
-
-  await db.collection('appointments').updateOne({ id }, { $set: updates });
-  return json({ message: 'Booking updated' });
+  const body = await req.json();
+  const up = {};
+  if (body.status) up.status = body.status;
+  if (body.notes !== undefined) up.notes = body.notes;
+  await db.collection('appointments').updateOne({ id }, { $set: up });
+  return json({ message: 'Updated' });
 }
 
-// GET /api/admin/clients
-async function handleAdminClients(request) {
+async function adminClients(req) {
   const db = await getDb();
-  const { searchParams } = new URL(request.url);
+  const { searchParams } = new URL(req.url);
   const search = searchParams.get('search');
-
-  let customers = await db.collection('customers').find().toArray();
-
-  if (search) {
-    const s = search.toLowerCase();
-    customers = customers.filter(c =>
-      `${c.first_name} ${c.last_name}`.toLowerCase().includes(s) ||
-      c.email.toLowerCase().includes(s)
-    );
-  }
-
-  const allBookings = await db.collection('appointments').find({ status: { $ne: 'cancelled' } }).toArray();
-
-  const enriched = customers.map(({ _id, password_hash, ...c }) => {
-    const custBookings = allBookings.filter(b => b.customer_id === c.id);
-    const sortedByDate = custBookings.sort((a, b) => b.date.localeCompare(a.date));
-    return {
-      ...c,
-      total_visits: custBookings.length,
-      last_visit: sortedByDate[0]?.date || null
-    };
+  let custs = await db.collection('customers').find().toArray();
+  if (search) { const s = search.toLowerCase(); custs = custs.filter(c => `${c.first_name} ${c.last_name}`.toLowerCase().includes(s) || c.email.includes(s)); }
+  const allAppts = await db.collection('appointments').find({ status: { $ne: 'cancelled' } }).toArray();
+  const data = custs.map(({ _id, password_hash, ...c }) => {
+    const cb = allAppts.filter(a => a.customer_id === c.id).sort((a, b) => b.date.localeCompare(a.date));
+    return { ...c, total_visits: cb.length, last_visit: cb[0]?.date || null };
   });
-
-  return json({ data: enriched });
+  return json({ data });
 }
 
-// GET /api/admin/clients/:id
-async function handleAdminClientDetail(request, id) {
+async function adminClientDetail(req, id) {
   const db = await getDb();
-  const customer = await db.collection('customers').findOne({ id });
-  if (!customer) return json({ error: 'Client not found' }, 404);
-
-  const { _id, password_hash, ...c } = customer;
-  const bookings = await db.collection('appointments').find({ customer_id: id }).sort({ date: -1 }).toArray();
-
-  const svcIds = [...new Set(bookings.map(b => b.service_id))];
-  const staffIds = [...new Set(bookings.map(b => b.staff_id))];
-  const svcs = await db.collection('services').find({ id: { $in: svcIds } }).toArray();
-  const staffList = await db.collection('staff').find({ id: { $in: staffIds } }).toArray();
-  const svcMap = Object.fromEntries(svcs.map(s => [s.id, s]));
-  const staffMap = Object.fromEntries(staffList.map(s => [s.id, s]));
-
-  const enrichedBookings = bookings.map(({ _id: bId, ...b }) => ({
-    ...b,
-    service_name: svcMap[b.service_id]?.name,
-    service_price: svcMap[b.service_id]?.price,
-    staff_name: staffMap[b.staff_id]?.name
-  }));
-
-  return json({ data: { ...c, bookings: enrichedBookings } });
+  const c = await db.collection('customers').findOne({ id });
+  if (!c) return json({ error: 'Not found' }, 404);
+  const { _id, password_hash, ...cust } = c;
+  const appts = await db.collection('appointments').find({ customer_id: id }).sort({ date: -1 }).toArray();
+  const svIds = [...new Set(appts.map(a => a.service_id))];
+  const stIds = [...new Set(appts.map(a => a.staff_id))];
+  const svcs = await db.collection('services').find({ id: { $in: svIds } }).toArray();
+  const staffs = await db.collection('staff').find({ id: { $in: stIds } }).toArray();
+  const svM = Object.fromEntries(svcs.map(s => [s.id, s]));
+  const stM = Object.fromEntries(staffs.map(s => [s.id, s]));
+  const bookings = appts.map(({ _id: x, ...a }) => ({ ...a, service_name: svM[a.service_id]?.name, service_price: svM[a.service_id]?.price, staff_name: stM[a.staff_id]?.name }));
+  return json({ data: { ...cust, bookings } });
 }
 
-// GET /api/admin/services
-async function handleAdminGetServices() {
-  const db = await getDb();
-  const services = await db.collection('services').find().toArray();
-  return json({ data: services.map(({ _id, ...s }) => s) });
+async function adminGetServices() { const db = await getDb(); const s = await db.collection('services').find().toArray(); return json({ data: s.map(({ _id, ...x }) => x) }); }
+async function adminAddService(req) {
+  const db = await getDb(); const b = await req.json();
+  const s = { id: uuidv4(), name: b.name, duration_mins: b.duration_mins, price: b.price, description: b.description || '', active: true };
+  await db.collection('services').insertOne(s); return json({ data: s }, 201);
+}
+async function adminUpdateService(req, id) {
+  const db = await getDb(); const b = await req.json(); const u = {};
+  if (b.name !== undefined) u.name = b.name; if (b.duration_mins !== undefined) u.duration_mins = b.duration_mins;
+  if (b.price !== undefined) u.price = b.price; if (b.description !== undefined) u.description = b.description; if (b.active !== undefined) u.active = b.active;
+  await db.collection('services').updateOne({ id }, { $set: u }); return json({ message: 'Updated' });
+}
+async function adminGetStaff() {
+  const db = await getDb(); const s = await db.collection('staff').find().toArray();
+  const av = await db.collection('availability').find().toArray();
+  return json({ data: s.map(({ _id, ...x }) => ({ ...x, availability: av.filter(a => a.staff_id === x.id).map(({ _id: y, ...a }) => a) })) });
+}
+async function adminUpdateStaff(req, id) {
+  const db = await getDb(); const b = await req.json(); const u = {};
+  if (b.name !== undefined) u.name = b.name; if (b.speciality !== undefined) u.speciality = b.speciality;
+  if (b.bio !== undefined) u.bio = b.bio; if (b.available !== undefined) u.available = b.available;
+  await db.collection('staff').updateOne({ id }, { $set: u }); return json({ message: 'Updated' });
 }
 
-// POST /api/admin/services
-async function handleAdminAddService(request) {
+async function seed() {
   const db = await getDb();
-  const body = await request.json();
-  const service = {
-    id: uuidv4(),
-    name: body.name,
-    duration_mins: body.duration_mins,
-    price: body.price,
-    description: body.description || '',
-    active: true
-  };
-  await db.collection('services').insertOne(service);
-  return json({ data: service }, 201);
-}
+  await Promise.all(['services', 'staff', 'availability', 'appointments', 'customers'].map(c => db.collection(c).deleteMany({})));
 
-// PUT /api/admin/services/:id
-async function handleAdminUpdateService(request, id) {
-  const db = await getDb();
-  const body = await request.json();
-  const updates = {};
-  if (body.name !== undefined) updates.name = body.name;
-  if (body.duration_mins !== undefined) updates.duration_mins = body.duration_mins;
-  if (body.price !== undefined) updates.price = body.price;
-  if (body.description !== undefined) updates.description = body.description;
-  if (body.active !== undefined) updates.active = body.active;
-
-  await db.collection('services').updateOne({ id }, { $set: updates });
-  return json({ message: 'Service updated' });
-}
-
-// GET /api/admin/staff
-async function handleAdminGetStaff() {
-  const db = await getDb();
-  const staff = await db.collection('staff').find().toArray();
-  const availability = await db.collection('availability').find().toArray();
-
-  const enriched = staff.map(({ _id, ...s }) => ({
-    ...s,
-    availability: availability.filter(a => a.staff_id === s.id).map(({ _id: aId, ...a }) => a)
-  }));
-
-  return json({ data: enriched });
-}
-
-// PUT /api/admin/staff/:id
-async function handleAdminUpdateStaff(request, id) {
-  const db = await getDb();
-  const body = await request.json();
-  const updates = {};
-  if (body.name !== undefined) updates.name = body.name;
-  if (body.speciality !== undefined) updates.speciality = body.speciality;
-  if (body.bio !== undefined) updates.bio = body.bio;
-  if (body.available !== undefined) updates.available = body.available;
-
-  await db.collection('staff').updateOne({ id }, { $set: updates });
-
-  if (body.availability) {
-    await db.collection('availability').deleteMany({ staff_id: id });
-    for (const a of body.availability) {
-      await db.collection('availability').insertOne({
-        id: uuidv4(), staff_id: id, day_of_week: a.day_of_week,
-        start_time: a.start_time, end_time: a.end_time
-      });
-    }
-  }
-
-  return json({ message: 'Staff updated' });
-}
-
-// GET /api/admin/settings
-async function handleAdminGetSettings() {
-  const db = await getDb();
-  let settings = await db.collection('settings').findOne({ id: 'main' });
-  if (!settings) {
-    settings = {
-      id: 'main', business_name: 'The Strand Salon', address: '14 Grafton Street, Dublin 2',
-      phone: '+353 1 234 5678', email: 'hello@strandsalon.ie',
-      hours: { mon: '9:00-19:00', tue: '9:00-19:00', wed: '9:00-19:00', thu: '9:00-19:00', fri: '9:00-19:00', sat: '9:00-19:00', sun: 'Closed' },
-      min_notice_hours: 2, cancellation_hours: 24
-    };
-  }
-  const { _id, ...s } = settings;
-  return json({ data: s });
-}
-
-// PUT /api/admin/settings
-async function handleAdminUpdateSettings(request) {
-  const db = await getDb();
-  const body = await request.json();
-  await db.collection('settings').updateOne({ id: 'main' }, { $set: body }, { upsert: true });
-  return json({ message: 'Settings updated' });
-}
-
-// POST /api/seed
-async function handleSeed() {
-  const db = await getDb();
-
-  // Clear existing data
-  await db.collection('services').deleteMany({});
-  await db.collection('staff').deleteMany({});
-  await db.collection('availability').deleteMany({});
-  await db.collection('appointments').deleteMany({});
-  await db.collection('customers').deleteMany({});
-  await db.collection('settings').deleteMany({});
-
-  // Services
   const services = [
-    { id: uuidv4(), name: 'Cut & Blow Dry', duration_mins: 60, price: 55, description: 'Expert precision cutting followed by a professional blow dry for a polished, salon-fresh finish.', active: true },
-    { id: uuidv4(), name: 'Balayage', duration_mins: 150, price: 120, description: 'Hand-painted highlights for a natural, sun-kissed look that grows out beautifully.', active: true },
-    { id: uuidv4(), name: 'Root Colour', duration_mins: 90, price: 85, description: 'Seamless root touch-up to keep your colour looking fresh and vibrant.', active: true },
-    { id: uuidv4(), name: 'Keratin Treatment', duration_mins: 120, price: 180, description: 'Smoothing treatment that eliminates frizz and adds incredible shine for up to 12 weeks.', active: true },
-    { id: uuidv4(), name: 'Trim', duration_mins: 30, price: 35, description: 'A quick shape-up to keep your style looking sharp between full appointments.', active: true },
-    { id: uuidv4(), name: 'Full Highlights', duration_mins: 120, price: 140, description: 'All-over highlights for dramatic dimension and brightness throughout.', active: true },
-    { id: uuidv4(), name: 'Toner', duration_mins: 45, price: 45, description: 'Colour-correcting toner to neutralise brassiness and enhance your shade.', active: true },
+    { id: uuidv4(), name: 'Cut & Blow Dry', duration_mins: 60, price: 55, description: 'Precision cut and professional blow dry.', active: true },
+    { id: uuidv4(), name: 'Balayage', duration_mins: 150, price: 120, description: 'Hand-painted highlights for a natural sun-kissed look.', active: true },
+    { id: uuidv4(), name: 'Root Colour', duration_mins: 90, price: 85, description: 'Seamless root touch-up to keep colour fresh.', active: true },
+    { id: uuidv4(), name: 'Trim', duration_mins: 30, price: 35, description: 'Quick shape-up between full appointments.', active: true },
+  ];
+  const staff = [
+    { id: uuidv4(), name: 'Sarah', speciality: 'Colour Specialist', bio: 'Senior colourist with 8 years experience in balayage and creative colour.', available: true },
+    { id: uuidv4(), name: 'Emma', speciality: 'Cuts & Styling', bio: 'Style director known for precision cuts, from classic bobs to modern layers.', available: true },
+    { id: uuidv4(), name: 'Kate', speciality: 'Treatments', bio: 'Treatment specialist focused on hair health and restorative care.', available: true },
   ];
   await db.collection('services').insertMany(services);
-
-  // Staff
-  const staff = [
-    { id: uuidv4(), name: 'Sarah', speciality: 'colour', bio: 'Senior colourist with 8 years of experience. Specialises in balayage, highlights, and creative colour.', photo_url: '', available: true },
-    { id: uuidv4(), name: 'Emma', speciality: 'cuts & styling', bio: 'Style director known for precision cuts and effortless styling. From classic bobs to modern layers.', photo_url: '', available: true },
-    { id: uuidv4(), name: 'Kate', speciality: 'treatments', bio: 'Treatment specialist focused on hair health. Expert in keratin smoothing and restorative care.', photo_url: '', available: true },
-  ];
   await db.collection('staff').insertMany(staff);
 
-  // Availability (Mon-Sat for all staff)
-  const availDocs = [];
-  for (const s of staff) {
-    for (let day = 1; day <= 6; day++) {
-      availDocs.push({ id: uuidv4(), staff_id: s.id, day_of_week: day, start_time: '09:00', end_time: '19:00' });
-    }
-  }
-  await db.collection('availability').insertMany(availDocs);
+  const avDocs = [];
+  for (const s of staff) { for (let d = 1; d <= 6; d++) avDocs.push({ id: uuidv4(), staff_id: s.id, day_of_week: d, start_time: '09:00', end_time: '19:00' }); }
+  await db.collection('availability').insertMany(avDocs);
 
-  // Customers
   const customers = [
-    { id: uuidv4(), email: 'aoife@email.com', first_name: 'Aoife', last_name: 'Murphy', phone: '+353 87 123 4567', has_account: false, created_at: new Date().toISOString() },
-    { id: uuidv4(), email: 'siobhan@email.com', first_name: 'Siobhan', last_name: "O'Brien", phone: '+353 86 234 5678', has_account: false, created_at: new Date().toISOString() },
-    { id: uuidv4(), email: 'niamh@email.com', first_name: 'Niamh', last_name: 'Kelly', phone: '+353 85 345 6789', has_account: false, created_at: new Date().toISOString() },
-    { id: uuidv4(), email: 'ciara@email.com', first_name: 'Ciara', last_name: 'Walsh', phone: '+353 83 456 7890', has_account: false, created_at: new Date().toISOString() },
-    { id: uuidv4(), email: 'roisin@email.com', first_name: 'Roisin', last_name: 'Byrne', phone: '+353 87 567 8901', has_account: false, created_at: new Date().toISOString() },
-    { id: uuidv4(), email: 'sinead@email.com', first_name: 'Sinead', last_name: 'Ryan', phone: '+353 86 678 9012', has_account: false, created_at: new Date().toISOString() },
+    { id: uuidv4(), email: 'aoife.murphy@email.com', first_name: 'Aoife', last_name: 'Murphy', phone: '+353 87 123 4567', created_at: new Date().toISOString() },
+    { id: uuidv4(), email: 'siobhan.obrien@email.com', first_name: 'Siobhan', last_name: "O'Brien", phone: '+353 86 234 5678', created_at: new Date().toISOString() },
+    { id: uuidv4(), email: 'niamh.kelly@email.com', first_name: 'Niamh', last_name: 'Kelly', phone: '+353 85 345 6789', created_at: new Date().toISOString() },
+    { id: uuidv4(), email: 'ciara.walsh@email.com', first_name: 'Ciara', last_name: 'Walsh', phone: '+353 83 456 7890', created_at: new Date().toISOString() },
+    { id: uuidv4(), email: 'roisin.byrne@email.com', first_name: 'Roisin', last_name: 'Byrne', phone: '+353 87 567 8901', created_at: new Date().toISOString() },
+    { id: uuidv4(), email: 'sinead.ryan@email.com', first_name: 'Sinead', last_name: 'Ryan', phone: '+353 86 678 9012', created_at: new Date().toISOString() },
+    { id: uuidv4(), email: 'orla.doyle@email.com', first_name: 'Orla', last_name: 'Doyle', phone: '+353 85 789 0123', created_at: new Date().toISOString() },
+    { id: uuidv4(), email: 'maeve.connor@email.com', first_name: 'Maeve', last_name: 'Connor', phone: '+353 83 890 1234', created_at: new Date().toISOString() },
   ];
   await db.collection('customers').insertMany(customers);
 
-  // Settings
-  await db.collection('settings').insertOne({
-    id: 'main', business_name: 'The Strand Salon', address: '14 Grafton Street, Dublin 2',
-    phone: '+353 1 234 5678', email: 'hello@strandsalon.ie',
-    hours: { mon: '9:00-19:00', tue: '9:00-19:00', wed: '9:00-19:00', thu: '9:00-19:00', fri: '9:00-19:00', sat: '9:00-19:00', sun: 'Closed' },
-    min_notice_hours: 2, cancellation_hours: 24
-  });
-
-  // Generate bookings
   const today = new Date();
   const times = ['09:00','09:30','10:00','10:30','11:00','11:30','12:00','13:00','13:30','14:00','14:30','15:00','15:30','16:00','16:30','17:00'];
-  const statuses = ['confirmed', 'pending'];
-  const appointments = [];
+  const appts = [];
 
-  // 5 today
-  const todayStr = formatDate(today);
-  const todayTimes = ['09:30','11:00','13:00','14:30','16:00'];
-  const todayStatuses = ['confirmed','confirmed','pending','confirmed','pending'];
-  for (let i = 0; i < 5; i++) {
-    appointments.push({
-      id: uuidv4(), customer_id: customers[i % customers.length].id,
-      staff_id: staff[i % staff.length].id, service_id: services[i % services.length].id,
-      date: todayStr, start_time: todayTimes[i], status: todayStatuses[i],
-      notes: '', reference: generateRef(), created_at: new Date().toISOString()
-    });
+  // 6 today
+  const tStr = fmtDate(today);
+  const tTimes = ['09:00','10:30','11:00','13:00','14:30','16:00'];
+  const tStatus = ['confirmed','confirmed','pending','confirmed','confirmed','pending'];
+  for (let i = 0; i < 6; i++) {
+    appts.push({ id: uuidv4(), customer_id: customers[i % 8].id, staff_id: staff[i % 3].id, service_id: services[i % 4].id, date: tStr, start_time: tTimes[i], status: tStatus[i], notes: '', reference: genRef(), created_at: new Date().toISOString() });
   }
 
-  // 15 past bookings
-  for (let i = 0; i < 15; i++) {
-    const d = new Date(today);
-    d.setDate(d.getDate() - (1 + Math.floor(i * 14 / 15)));
+  // 18 past
+  for (let i = 0; i < 18; i++) {
+    const d = new Date(today); d.setDate(d.getDate() - (1 + Math.floor(i * 14 / 18)));
     if (d.getDay() === 0) d.setDate(d.getDate() - 1);
-    appointments.push({
-      id: uuidv4(), customer_id: customers[i % customers.length].id,
-      staff_id: staff[i % staff.length].id, service_id: services[i % services.length].id,
-      date: formatDate(d), start_time: times[i % times.length], status: 'confirmed',
-      notes: '', reference: generateRef(), created_at: new Date(d.getTime() - 86400000).toISOString()
-    });
+    appts.push({ id: uuidv4(), customer_id: customers[i % 8].id, staff_id: staff[i % 3].id, service_id: services[i % 4].id, date: fmtDate(d), start_time: times[i % times.length], status: 'confirmed', notes: '', reference: genRef(), created_at: new Date(d.getTime() - 86400000).toISOString() });
   }
 
-  // 8 upcoming
-  for (let i = 0; i < 8; i++) {
-    const d = new Date(today);
-    d.setDate(d.getDate() + 1 + Math.floor(i * 14 / 8));
+  // 10 upcoming
+  for (let i = 0; i < 10; i++) {
+    const d = new Date(today); d.setDate(d.getDate() + 1 + Math.floor(i * 14 / 10));
     if (d.getDay() === 0) d.setDate(d.getDate() + 1);
-    appointments.push({
-      id: uuidv4(), customer_id: customers[i % customers.length].id,
-      staff_id: staff[i % staff.length].id, service_id: services[i % services.length].id,
-      date: formatDate(d), start_time: times[(i + 3) % times.length], status: statuses[i % 2],
-      notes: '', reference: generateRef(), created_at: new Date().toISOString()
-    });
+    appts.push({ id: uuidv4(), customer_id: customers[i % 8].id, staff_id: staff[i % 3].id, service_id: services[i % 4].id, date: fmtDate(d), start_time: times[(i + 2) % times.length], status: i % 3 === 0 ? 'pending' : 'confirmed', notes: '', reference: genRef(), created_at: new Date().toISOString() });
   }
 
-  await db.collection('appointments').insertMany(appointments);
-
-  return json({ message: 'Database seeded successfully', counts: { services: services.length, staff: staff.length, customers: customers.length, appointments: appointments.length } });
+  await db.collection('appointments').insertMany(appts);
+  return json({ message: 'Seeded', counts: { services: 4, staff: 3, customers: 8, appointments: appts.length } });
 }
 
-// ==================== MAIN ROUTER ====================
-
-async function handler(request, context) {
-  const params = context.params;
-  const pathSegments = params?.path || [];
-  const path = pathSegments.join('/');
-  const method = request.method;
-
+// ========== ROUTER ==========
+async function handler(req, ctx) {
+  const segs = ctx.params?.path || [];
+  const path = segs.join('/');
+  const m = req.method;
   try {
-    // Public
-    if (method === 'GET' && path === 'services') return await handleGetServices();
-    if (method === 'GET' && path === 'staff') return await handleGetStaff();
-    if (method === 'GET' && path === 'availability') return await handleGetAvailability(request);
-    if (method === 'POST' && path === 'bookings') return await handleCreateBooking(request);
-    if (method === 'GET' && pathSegments[0] === 'bookings' && pathSegments.length === 2)
-      return await handleGetBooking(pathSegments[1]);
+    if (m === 'GET' && path === 'services') return await getServices();
+    if (m === 'GET' && path === 'staff') return await getStaff();
+    if (m === 'GET' && path === 'availability') return await getAvailability(req);
+    if (m === 'POST' && path === 'bookings') return await createBooking(req);
+    if (m === 'POST' && path === 'admin/login') return await adminLogin(req);
 
-    // Auth
-    if (method === 'POST' && path === 'auth/register') return await handleAuthRegister(request);
-    if (method === 'POST' && path === 'auth/login') return await handleAuthLogin(request);
-    if (method === 'GET' && path === 'auth/me') return await handleAuthMe(request);
-
-    // Account
-    if (method === 'GET' && path === 'account/bookings') return await handleAccountBookings(request);
-    if (method === 'PATCH' && pathSegments[0] === 'account' && pathSegments[1] === 'bookings' && pathSegments[3] === 'cancel')
-      return await handleCancelBooking(request, pathSegments[2]);
-    if (method === 'GET' && path === 'account/profile') return await handleAccountProfile(request);
-    if (method === 'PUT' && path === 'account/profile') return await handleUpdateProfile(request);
-
-    // Admin login
-    if (method === 'POST' && path === 'admin/login') return await handleAdminLogin(request);
-
-    // Admin (protected)
+    // Admin protected
     if (path.startsWith('admin/') && path !== 'admin/login') {
-      const admin = getAuthFromRequest(request);
-      if (!admin || admin.role !== 'admin') return json({ error: 'Unauthorized' }, 401);
+      const a = getAuth(req); if (!a || a.role !== 'admin') return json({ error: 'Unauthorized' }, 401);
     }
-
-    if (method === 'GET' && path === 'admin/stats') return await handleAdminStats();
-    if (method === 'GET' && path === 'admin/bookings') return await handleAdminBookings(request);
-    if (method === 'PATCH' && pathSegments[0] === 'admin' && pathSegments[1] === 'bookings' && pathSegments.length === 3)
-      return await handleAdminUpdateBooking(request, pathSegments[2]);
-    if (method === 'GET' && path === 'admin/clients') return await handleAdminClients(request);
-    if (method === 'GET' && pathSegments[0] === 'admin' && pathSegments[1] === 'clients' && pathSegments.length === 3)
-      return await handleAdminClientDetail(request, pathSegments[2]);
-    if (method === 'GET' && path === 'admin/services') return await handleAdminGetServices();
-    if (method === 'POST' && path === 'admin/services') return await handleAdminAddService(request);
-    if (method === 'PUT' && pathSegments[0] === 'admin' && pathSegments[1] === 'services' && pathSegments.length === 3)
-      return await handleAdminUpdateService(request, pathSegments[2]);
-    if (method === 'GET' && path === 'admin/staff') return await handleAdminGetStaff();
-    if (method === 'PUT' && pathSegments[0] === 'admin' && pathSegments[1] === 'staff' && pathSegments.length === 3)
-      return await handleAdminUpdateStaff(request, pathSegments[2]);
-    if (method === 'GET' && path === 'admin/settings') return await handleAdminGetSettings();
-    if (method === 'PUT' && path === 'admin/settings') return await handleAdminUpdateSettings(request);
-
-    // Seed
-    if (method === 'POST' && path === 'seed') return await handleSeed();
-
-    return json({ error: 'Not found', path, method }, 404);
-  } catch (error) {
-    console.error('API Error:', error);
-    return json({ error: error.message || 'Internal server error' }, 500);
-  }
+    if (m === 'GET' && path === 'admin/stats') return await adminStats();
+    if (m === 'GET' && path === 'admin/bookings') return await adminBookings(req);
+    if (m === 'PATCH' && segs[0] === 'admin' && segs[1] === 'bookings' && segs.length === 3) return await adminUpdateBooking(req, segs[2]);
+    if (m === 'GET' && path === 'admin/clients') return await adminClients(req);
+    if (m === 'GET' && segs[0] === 'admin' && segs[1] === 'clients' && segs.length === 3) return await adminClientDetail(req, segs[2]);
+    if (m === 'GET' && path === 'admin/services') return await adminGetServices();
+    if (m === 'POST' && path === 'admin/services') return await adminAddService(req);
+    if (m === 'PUT' && segs[0] === 'admin' && segs[1] === 'services' && segs.length === 3) return await adminUpdateService(req, segs[2]);
+    if (m === 'GET' && path === 'admin/staff') return await adminGetStaff();
+    if (m === 'PUT' && segs[0] === 'admin' && segs[1] === 'staff' && segs.length === 3) return await adminUpdateStaff(req, segs[2]);
+    if (m === 'POST' && path === 'seed') return await seed();
+    return json({ error: 'Not found' }, 404);
+  } catch (e) { console.error('API Error:', e); return json({ error: e.message }, 500); }
 }
 
-export async function OPTIONS() {
-  return new NextResponse(null, {
-    status: 204,
-    headers: {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    }
-  });
-}
-
+export async function OPTIONS() { return new NextResponse(null, { status: 204, headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type,Authorization' } }); }
 export { handler as GET, handler as POST, handler as PUT, handler as PATCH, handler as DELETE };
