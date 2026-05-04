@@ -13,29 +13,36 @@ export default function AdminLogin() {
   const submit = async (e) => {
     e.preventDefault(); setLoading(true); setErr('');
     try {
-      const r = await fetch('/api/admin/login', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({email,password:pw}) });
+      const r = await fetch('/api/admin/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password: pw }) });
       const d = await r.json();
-      if (!r.ok) throw new Error(d.error||'Failed');
+      if (!r.ok) throw new Error(d.error || 'Failed');
       localStorage.setItem('admin_token', d.token);
       router.push('/admin/dashboard');
-    } catch(e) { setErr(e.message); }
+    } catch (e) { setErr(e.message); }
     setLoading(false);
   };
+
+  const inputCls = 'w-full bg-[#111113] border border-white/[0.06] rounded-lg px-4 py-2.5 text-white text-sm focus:outline-none focus:border-white/20 transition-colors placeholder-[#52525b]';
 
   return (
     <div className="min-h-screen flex items-center justify-center px-4">
       <div className="w-full max-w-xs">
         <div className="text-center mb-8">
-          <Scissors className="w-8 h-8 text-[#C8A97E] mx-auto mb-3"/>
-          <h1 className="font-serif text-2xl text-white">Admin Login</h1>
+          <div className="w-12 h-12 rounded-xl bg-white/[0.06] flex items-center justify-center mx-auto mb-4">
+            <Scissors className="w-5 h-5 text-white" />
+          </div>
+          <h1 className="text-xl font-medium text-white">Sign in</h1>
+          <p className="text-[#52525b] text-sm mt-1">The Strand Salon — Admin</p>
         </div>
         <form onSubmit={submit} className="space-y-3">
-          <input type="email" value={email} onChange={e=>setEmail(e.target.value)} placeholder="Email" className="w-full bg-[#1a1a1a] border border-[#2a2a2a] rounded-md px-4 py-2.5 text-white text-sm focus:outline-none focus:border-[#C8A97E]"/>
-          <input type="password" value={pw} onChange={e=>setPw(e.target.value)} placeholder="Password" className="w-full bg-[#1a1a1a] border border-[#2a2a2a] rounded-md px-4 py-2.5 text-white text-sm focus:outline-none focus:border-[#C8A97E]"/>
+          <input type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="Email" className={inputCls} />
+          <input type="password" value={pw} onChange={e => setPw(e.target.value)} placeholder="Password" className={inputCls} />
           {err && <p className="text-red-400 text-xs">{err}</p>}
-          <button type="submit" disabled={loading} className="w-full bg-[#C8A97E] text-[#0a0a0a] py-2.5 rounded-md font-semibold text-sm hover:bg-[#d4b88e] disabled:opacity-50 flex items-center justify-center gap-2">{loading?<Loader2 size={16} className="animate-spin"/>:'Sign In'}</button>
+          <button type="submit" disabled={loading} className="w-full bg-white text-[#09090b] h-10 rounded-lg font-semibold text-sm hover:bg-white/90 disabled:opacity-40 flex items-center justify-center gap-2 btn-press transition-colors">
+            {loading ? <Loader2 size={16} className="animate-spin" /> : 'Sign In'}
+          </button>
         </form>
-        <p className="text-[#a0a0a0] text-[10px] text-center mt-4">admin@demo.com / demo123</p>
+        <p className="text-[#52525b] text-[11px] text-center mt-6 font-mono">admin@demo.com / demo123</p>
       </div>
     </div>
   );
